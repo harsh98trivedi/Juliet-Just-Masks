@@ -67,42 +67,55 @@ class Juliet_Router {
 
 		$raw_path = '';
 
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$req_path    = (string) wp_parse_url( $request_uri, PHP_URL_PATH );
+
 		if ( is_object( $wp ) && ! empty( $wp->request ) ) {
 			$raw_path = (string) $wp->request;
 		} else {
-			$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-			$parsed      = wp_parse_url( $request_uri );
-			$path        = isset( $parsed['path'] ) ? $parsed['path'] : '';
+			$path = $req_path;
 
-			// Strip WordPress home directory if WP is installed in a subfolder
+			// Strip WordPress home directory if WP is installed in a subfolder.
 			$home_path = (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH );
-			if ( '/' !== $home_path && '' !== $home_path && 0 === strpos( $path, $home_path ) ) {
+			if ( '/' !== $home_path && '' !== $home_path && 0 === stripos( $path, $home_path ) ) {
 				$path = substr( $path, strlen( $home_path ) );
 			}
 
-			$raw_path = trim( $path, '/' );
+			$raw_path = $path;
 		}
 
-		if ( '' === $raw_path ) {
+		// Collapse repeated slashes and trim outer slashes.
+		$raw_path = trim( (string) preg_replace( '#/+#', '/', $raw_path ), '/' );
+
+		// Strip front-controller prefix (e.g. index.php/my-mask).
+		if ( 0 === stripos( $raw_path, 'index.php/' ) ) {
+			$raw_path = substr( $raw_path, strlen( 'index.php/' ) );
+		}
+
+		if ( '' === $raw_path || 'index.php' === strtolower( $raw_path ) ) {
 			return;
 		}
 
-		// Split first segment as slug, remainder as subpath
+		// Split first segment as slug, remainder as subpath.
 		$parts   = explode( '/', $raw_path, 2 );
-		$slug    = strtolower( $parts[0] );
+		$slug    = strtolower( rawurldecode( $parts[0] ) );
 		$subpath = isset( $parts[1] ) ? $parts[1] : '';
+
+		// Preserve trailing slash on non-empty subpath from original REQUEST_URI.
+		if ( '' !== $subpath && '/' === substr( $req_path, -1 ) && '/' !== substr( $subpath, -1 ) ) {
+			$subpath .= '/';
+		}
 
 		$active_map = $this->store->active_map();
 
 		if ( isset( $active_map[ $slug ] ) ) {
 			$mask = $active_map[ $slug ];
 
-			// Canonical trailing slash redirect for bare mask root slug (/s -> /s/)
-			$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-			$req_path    = (string) wp_parse_url( $request_uri, PHP_URL_PATH );
-
-			if ( '' === $subpath && '/' !== substr( $req_path, -1 ) && ( ! isset( $_SERVER['REQUEST_METHOD'] ) || in_array( strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ), array( 'GET', 'HEAD' ), true ) ) ) {
-				$query = ! empty( $_SERVER['QUERY_STRING'] ) ? '?' . sanitize_text_field( wp_unslash( $_SERVER['QUERY_STRING'] ) ) : '';
+			// Canonical trailing slash redirect for bare mask root slug (/s -> /s/).
+			$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : 'GET';
+			if ( '' === $subpath && '/' !== substr( $req_path, -1 ) && in_array( $method, array( 'GET', 'HEAD' ), true ) ) {
+				$raw_query = isset( $_SERVER['QUERY_STRING'] ) ? str_replace( array( "\r", "\n", "\0" ), '', wp_unslash( $_SERVER['QUERY_STRING'] ) ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+				$query     = '' !== $raw_query ? '?' . $raw_query : '';
 				wp_safe_redirect( home_url( '/' . $slug . '/' . $query ), 301 );
 				exit;
 			}

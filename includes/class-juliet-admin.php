@@ -44,6 +44,7 @@ class Juliet_Admin {
 		add_action( 'wp_ajax_juliet_import_masks', array( $this, 'ajax_import_masks' ) );
 		add_action( 'wp_ajax_juliet_toggle_status', array( $this, 'ajax_toggle_status' ) );
 		add_action( 'wp_ajax_juliet_check_slug_conflict', array( $this, 'ajax_check_slug_conflict' ) );
+		add_action( 'wp_ajax_juliet_clear_cache', array( $this, 'ajax_clear_cache' ) );
 	}
 
 	/**
@@ -154,8 +155,9 @@ class Juliet_Admin {
 				'ajax_url'     => admin_url( 'admin-ajax.php' ),
 				'export_nonce' => wp_create_nonce( 'juliet_export_nonce' ),
 				'import_nonce' => wp_create_nonce( 'juliet_import_nonce' ),
-				'toggle_nonce' => wp_create_nonce( 'juliet_toggle_nonce' ),
-				'check_nonce'  => wp_create_nonce( 'juliet_check_nonce' ),
+				'toggle_nonce'      => wp_create_nonce( 'juliet_toggle_nonce' ),
+				'check_nonce'       => wp_create_nonce( 'juliet_check_nonce' ),
+				'clear_cache_nonce' => wp_create_nonce( 'juliet_clear_cache_nonce' ),
 			)
 		);
 	}
@@ -287,6 +289,27 @@ class Juliet_Admin {
 		$conflict = $this->check_slug_conflict( $slug, $mask_id );
 
 		wp_send_json_success( $conflict );
+	}
+
+	/**
+	 * AJAX handler: clears all cached proxy responses and flushes rewrite rules.
+	 */
+	public function ajax_clear_cache() {
+		check_ajax_referer( 'juliet_clear_cache_nonce', 'nonce' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( __( 'Permission denied.', 'juliet-just-masks' ) );
+		}
+
+		$this->store->invalidate_caches();
+		flush_rewrite_rules( false );
+		delete_option( 'juliet_flush_required' );
+
+		wp_send_json_success(
+			array(
+				'message' => __( 'Proxy cache cleared and rewrite rules flushed.', 'juliet-just-masks' ),
+			)
+		);
 	}
 
 	/**
@@ -589,11 +612,11 @@ class Juliet_Admin {
 						<img src="<?php echo esc_url( plugins_url( 'assets/images/icon.svg', JULIET_PLUGIN_FILE ) ); ?>" alt="<?php esc_attr_e( 'Juliet Just Masks Logo', 'juliet-just-masks' ); ?>" style="width:48px;height:48px;display:block;">
 					</div>
 					<div>
-						<h1 style="color:#247cf4; font-size:24px; font-weight:700; margin:0; line-height:1.2; display:flex; align-items:center; gap:10px;">
+						<h1 class="jjm-brand-title">
 							<?php esc_html_e( 'Masking Juliet', 'juliet-just-masks' ); ?>
 						</h1>
 						<small>
-							by <a href="https://harsh98trivedi.github.io/" target="_blank" rel="noopener noreferrer" style="color:#247cf4; text-decoration:none; font-weight:600;"><?php esc_html_e( 'Harsh Trivedi', 'juliet-just-masks' ); ?></a>
+							by <a href="https://harsh98trivedi.github.io/" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Harsh Trivedi', 'juliet-just-masks' ); ?></a>
 						</small>
 					</div>
 				</div>
@@ -607,6 +630,10 @@ class Juliet_Admin {
 						<span class="dashicons dashicons-heart" style="color:#ff4d6d; font-size:18px; width:18px; height:18px;"></span>
 						<span><?php esc_html_e( 'Donate', 'juliet-just-masks' ); ?></span>
 					</a>
+					<button type="button" id="jjm-btn-clear-cache" class="jjm-btn jjm-btn-ghost" title="<?php esc_attr_e( 'Purge cached proxy responses and flush rewrite rules', 'juliet-just-masks' ); ?>">
+						<span class="dashicons dashicons-update" style="font-size:18px; width:18px; height:18px;"></span>
+						<span><?php esc_html_e( 'Clear Cache', 'juliet-just-masks' ); ?></span>
+					</button>
 					<button type="button" id="jjm-btn-import" class="jjm-btn jjm-btn-ghost">
 						<span class="dashicons dashicons-upload" style="font-size:18px; width:18px; height:18px;"></span>
 						<span><?php esc_html_e( 'Import', 'juliet-just-masks' ); ?></span>
@@ -644,7 +671,7 @@ class Juliet_Admin {
 							<div class="jjm-conflict-alert hidden" id="jjm-slug-conflict-warning">
 								<span class="dashicons dashicons-warning"></span>
 								<span class="jjm-conflict-msg" id="jjm-conflict-text"></span>
-								<a href="#" id="jjm-conflict-link" target="_blank" rel="noopener noreferrer" class="jjm-conflict-link hidden"><?php esc_html_e( 'View &rarr;', 'juliet-just-masks' ); ?></a>
+								<a href="#" id="jjm-conflict-link" target="_blank" rel="noopener noreferrer" class="jjm-conflict-link hidden"><?php esc_html_e( 'View', 'juliet-just-masks' ); ?></a>
 							</div>
 							<p class="jjm-help">
 								<?php esc_html_e( 'Letters, numbers, dashes and underscores only.', 'juliet-just-masks' ); ?>
@@ -694,15 +721,15 @@ class Juliet_Admin {
 									<p style="margin:0 0 10px 0;"><strong><?php esc_html_e( 'What it does:', 'juliet-just-masks' ); ?></strong> <?php esc_html_e( 'Injects a `<base href="https://yourdomain.com/your-slug/">` tag into the remote document\'s `<head>`. This instructs the visitor\'s browser to resolve all relative links, scripts, stylesheets, and fetch requests against your local masked path instead of the WordPress root.', 'juliet-just-masks' ); ?></p>
 									<ul>
 										<li>
-											<strong><?php esc_html_e( '⚡ Modern JavaScript SPAs & Web Apps:', 'juliet-just-masks' ); ?></strong>
+											<strong><?php esc_html_e( 'Modern JavaScript SPAs & Web Apps:', 'juliet-just-masks' ); ?></strong>
 											<?php esc_html_e( 'Essential for React, Vue, Vite, Next.js, Angular, Nuxt, and Svelte applications that load dynamic code chunks (e.g. `./chunk-xyz.js`) or make relative AJAX requests (e.g. `./api/auth`). Without `<base>`, the browser requests them from your site\'s root (causing 404s). With `<base>`, they route cleanly through Juliet.', 'juliet-just-masks' ); ?>
 										</li>
 										<li>
-											<strong><?php esc_html_e( '🔒 Prevents CORS & Origin Escapes:', 'juliet-just-masks' ); ?></strong>
+											<strong><?php esc_html_e( 'Prevents CORS & Origin Escapes:', 'juliet-just-masks' ); ?></strong>
 											<?php esc_html_e( 'Ensures dynamic fetch() / XHR calls stay inside the reverse proxy rather than triggering browser cross-origin blocks or revealing the remote target server origin.', 'juliet-just-masks' ); ?>
 										</li>
 										<li>
-											<strong><?php esc_html_e( '📄 When to leave OFF:', 'juliet-just-masks' ); ?></strong>
+											<strong><?php esc_html_e( 'When to leave OFF:', 'juliet-just-masks' ); ?></strong>
 											<?php esc_html_e( 'For standard static HTML landing pages or marketing sites without client-side routing or dynamic chunk loading, you can safely leave this turned off.', 'juliet-just-masks' ); ?>
 										</li>
 									</ul>
@@ -811,7 +838,7 @@ class Juliet_Admin {
 							<!-- Info: target URL + copy -->
 							<div class="jjm-card-info">
 								<div class="jjm-card-info-inner">
-									<span class="jjm-info-label"><?php esc_html_e( 'URL MASK TARGET', 'juliet-just-masks' ); ?></span>
+									<span class="jjm-info-label"><?php esc_html_e( 'Target', 'juliet-just-masks' ); ?></span>
 									<span class="jjm-info-value" title="<?php echo esc_attr( $mask->target_url ); ?>" data-copy="<?php echo esc_url( $mask->target_url ); ?>"><?php echo esc_html( $mask->target_url ); ?></span>
 								</div>
 								<button type="button" class="jjm-inline-copy jjm-copy-btn" data-copy="<?php echo esc_url( $mask->target_url ); ?>" title="<?php esc_attr_e( 'Copy target URL', 'juliet-just-masks' ); ?>">

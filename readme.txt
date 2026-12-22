@@ -3,8 +3,8 @@ Contributors: harsh98trivedi
 Tags: url-masking, mask-manager, reverse-proxy, url-masker, stealth-routing
 Donate link: https://buymeacoffee.com/harshtrivedi
 Requires at least: 6.2
-Tested up to: 7.1
-Stable tag: 1.0.1
+Tested up to: 7.2
+Stable tag: 1.1.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -20,11 +20,11 @@ As a lightweight, native **URL masker**, Juliet lets WordPress act as a stealth 
 = Why use Juliet Mask Manager? =
 
 * **Native URL Masking** — Serve remote applications, microservices, and landing pages on your own custom domain without iframes or server configuration.
-* **Smart Mask Manager** — Visual dashboard to create, manage, sort, search, and toggle active/inactive URL masks in real time.
-* **Fast Path Reverse Proxy** — Zero-latency early route matching hooks before WP Query to proxy requests at top speed.
-* **SPA & `<base>` Tag Injector** — Keeps relative script chunks, assets, and API requests properly routed through the proxy.
-* **Asset & Link Patcher** — Rewrites root-relative URLs, internal CSS `url()` assets, and external navigation links into your local mask namespace.
-* **SSRF Protection & Security** — Enterprise-grade IP and protocol validation protects your server from unsafe outbound requests.
+* **Smart Mask Manager** — Dashboard to create, manage, sort, search, and toggle active/inactive URL masks.
+* **Fast Path Reverse Proxy** — Early route matching hooks before `WP_Query` to proxy matched paths directly.
+* **SPA & `<base>` Tag Injector** — Keeps relative script chunks, assets, and API requests routed through the proxy.
+* **Asset & Link Patcher** — Rewrites root-relative URLs, internal CSS `url()` assets, and same-origin navigation links into your local mask namespace.
+* **SSRF Protection & Security** — IP and protocol validation blocks private and reserved targets on outbound requests and redirect hops.
 * **Companion to Romeo Redirect Manager** — The complete routing suite: Romeo for redirection, Juliet for masking.
 
 = Features =
@@ -59,12 +59,12 @@ Visiting `yoursite.com/marketing-hub` now renders the remote landing page while 
 
 == Screenshots ==
 
-1. Main Dashboard (Card View) — Overview of all active and inactive URL masks with instant toggles, quick copy actions, real-time search, and status filtering.
+1. Main Dashboard (Card View) — Overview of active and inactive URL masks with toggles, copy actions, search, and status filtering.
 2. Create & Edit Mask Interface — Clean configuration form with custom local path prefixing, target URL routing, and dynamic <base> tag injection.
 3. Interactive <base> Tag & SPA Guide Modal — Educational popup guide explaining Single Page Applications (React, Vue, Vite, Next.js, Angular, Svelte) and chunk proxy isolation.
 4. One-Click Backup & JSON Import — Safe migration modal with automated duplicate slug conflict detection and smart merge options.
 5. Fully Responsive Mobile Interface — Optimized layout and touch-friendly controls across smartphones, tablets, and desktop devices.
-6. Live Permalink Conflict Detection — Real-time warning alert preventing collisions with existing WordPress Pages, Posts, and Romeo 301 redirects before saving.
+6. Live Permalink Conflict Detection — Warning alert preventing collisions with existing WordPress Pages, Posts, and Romeo 301 redirects before saving.
 
 == Installation ==
 
@@ -107,7 +107,26 @@ Masks register at top priority. If you pick a path already used by a page, the m
 * `juliet_honor_loop_guard` — block requests that already carry the proxy signature (default true).
 
 == Changelog ==
- 
+
+= 1.1.0 =
+* Added: One-click "Clear Cache" button in the admin toolbar to purge cached proxy responses and flush rewrite rules.
+* Added: `X-Juliet-Cache` response header (`HIT`, `MISS`, `BYPASS`) for faster mask diagnostics.
+* Added: WordPress 7.2 compatibility.
+* Changed: Refined the admin dashboard with hairline-bordered cards, flatter controls, clean summary counts, full-width layout, centered search/filters, and Poppins typography matching Romeo Redirect Manager.
+* Fix: Manual SSRF-checked redirect following (up to 5 hops) so external third-party redirects (e.g. OAuth, Stripe) go directly to the browser while canonical same-origin hops stay masked.
+* Fix: Use the redirect-resolved effective URL as the patch base so relative links and assets on redirected pages resolve reliably.
+* Fix: Never cache `HEAD` or `3xx` responses (prevents empty-body cache poisoning on subsequent `GET` requests) and automatically purge response cache transients when masks change.
+* Fix: Handle array-valued remote headers (e.g. multiple `Set-Cookie` headers) cleanly on PHP 8+.
+* Fix: Handle `index.php/slug`, repeated slashes, percent-encoded slugs, subfolder installs, and raw query strings in early route matching.
+* Fix: Reset in-memory active mask cache whenever masks are invalidated in the same request.
+* Fix: Fix `rewrite_srcset()` encoding commas/spaces with `esc_url()` instead of `esc_attr()`.
+* Fix: Prevent double-prefixing root-relative asset URLs when `<base>` injection is enabled for subdirectory targets.
+* Fix: Rewrite `<meta http-equiv="refresh">`, `formaction`, `data-bg`, and `data-background` URLs into the local mask namespace.
+* Fix: Restrict `<base>` tag stripping to `<head>...</head>` so inline scripts remain untouched.
+* Fix: Tighten SSRF local-environment bypass so production sites never bypass private-IP checks by hostname alone.
+* Fix: Support `application/x-www-form-urlencoded` POST body forwarding when `php://input` is empty.
+* Fix: Repair JSON import conflict detection selector (`.jjm-card[data-slug]`), wire up the "Done & Refresh" button, and avoid raw `innerHTML` in custom select triggers.
+
 = 1.0.1 =
 * Fix: Prevent navigation escaping when remote links use 'www.' or apex domain variations.
 * Fix: Rewrite remote HTTP redirect (Location) headers back into the local mask slug instead of sending visitors to the external domain.

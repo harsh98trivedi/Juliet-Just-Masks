@@ -53,12 +53,17 @@ class Juliet_HTML_Patcher {
 			return $html;
 		}
 
+		$base_dir = $this->base_dir_of( $source_url );
+		if ( '' === $base_dir && ! empty( $mask->target_url ) ) {
+			$base_dir = $this->base_dir_of( $mask->target_url );
+		}
+
 		if ( ! empty( $mask->enable_base_inject ) ) {
 			$resolution = $this->local_mount_prefix( $mask );
 
-			$html = $this->rewrite_root_relative_urls( $html, $resolution );
-			$html = $this->rewrite_srcset( $html, $resolution );
-			$html = $this->rewrite_inline_css_urls( $html, $resolution );
+			$html = $this->rewrite_root_relative_urls( $html, $resolution, $base_dir );
+			$html = $this->rewrite_srcset( $html, $resolution, $base_dir );
+			$html = $this->rewrite_inline_css_urls( $html, $resolution, $base_dir );
 			$html = $this->inject_base_tag( $html, $this->local_doc_base( $mask ) );
 		} else {
 			$html = $this->rewrite_root_relative_urls( $html, $origin );
@@ -67,7 +72,9 @@ class Juliet_HTML_Patcher {
 			$html = $this->strip_remote_base_tag( $html, $origin, $mask, $source_url, $effective_url, $extra_hosts );
 		}
 
-		return $this->mask_remote_links( $html, $origin, $mask, $source_url, $effective_url, $extra_hosts );
+		$html = $this->mask_remote_links( $html, $origin, $mask, $source_url, $effective_url, $extra_hosts );
+
+		return $this->rewrite_meta_refresh( $html, $origin, $mask, $source_url, $effective_url, $extra_hosts );
 	}
 
 	/**
@@ -142,24 +149,46 @@ class Juliet_HTML_Patcher {
 	}
 
 	/**
+	 * Strips a matching remote base directory prefix from a root-relative path
+	 * to prevent double-prefixing (e.g. /mask/app/app/logo.png).
+	 *
+	 * @param string $value    Root-relative path (starting with /).
+	 * @param string $base_dir Remote base directory (e.g. '/app' or '').
+	 * @return string
+	 */
+	protected function strip_base_dir_prefix( $value, $base_dir ) {
+		if ( '' !== $base_dir && 0 === strpos( $value . '/', $base_dir . '/' ) ) {
+			$stripped = substr( $value, strlen( $base_dir ) );
+			return '' !== $stripped ? $stripped : '/';
+		}
+
+		return $value;
+	}
+
+	/**
 	 * Rewrites root-relative asset URLs to absolute URLs under a prefix.
 	 *
 	 * The prefix is the remote origin by default, or the local slug mount
 	 * when base injection is enabled. Covers all standard and modern HTML attributes.
 	 *
-	 * @param string $html   HTML.
-	 * @param string $prefix Resolution prefix (no trailing slash).
+	 * @param string $html     HTML.
+	 * @param string $prefix   Resolution prefix (no trailing slash).
+	 * @param string $base_dir Optional remote base directory to deduplicate.
 	 * @return string
 	 */
-	protected function rewrite_root_relative_urls( $html, $prefix ) {
+	protected function rewrite_root_relative_urls( $html, $prefix, $base_dir = '' ) {
 		$out = preg_replace_callback(
-			'~\s(src|href|action|poster|data-src|data-href|data-url|data-original|icon|manifest|background)(\s*=\s*)(["\'])(/(?!/)[^"\']*)\3~i',
-			function ( $m ) use ( $prefix ) {
+			'~\s(src|href|action|formaction|poster|data-src|data-href|data-url|data-original|data-bg|data-background|icon|manifest|background)(\s*=\s*)(["\'])(/(?!/)[^"\']*)\3~i',
+			function ( $m ) use ( $prefix, $base_dir ) {
 				$attr  = strtolower( $m[1] );
 				$value = $this->decode_attr( $m[4] );
 
 				if ( '#' === substr( $value, 0, 1 ) ) {
 					return $m[0];
+				}
+
+				if ( '' !== $base_dir ) {
+					$value = $this->strip_base_dir_prefix( $value, $base_dir );
 				}
 
 				$absolute = esc_url( $prefix . $value );
@@ -189,14 +218,15 @@ class Juliet_HTML_Patcher {
 	/**
 	 * Rewrites each candidate inside a srcset attribute under a prefix.
 	 *
-	 * @param string $html   HTML.
-	 * @param string $prefix Resolution prefix (no trailing slash).
+	 * @param string $html     HTML.
+	 * @param string $prefix   Resolution prefix (no trailing slash).
+	 * @param string $base_dir Optional remote base directory to deduplicate.
 	 * @return string
 	 */
-	public function rewrite_srcset( $html, $prefix ) {
+	public function rewrite_srcset( $html, $prefix, $base_dir = '' ) {
 		$out = preg_replace_callback(
 			'~\s(srcset|data-srcset)(\s*=\s*)(["\'])([^"\']+)\3~i',
-			function ( $m ) use ( $prefix ) {
+			function ( $m ) use ( $prefix, $base_dir ) {
 				$candidates = explode( ',', $m[4] );
 				$rebuilt    = array();
 
@@ -210,6 +240,9 @@ class Juliet_HTML_Patcher {
 					$url = trim( $parts[0] );
 
 					if ( '/' === substr( $url, 0, 1 ) && '//' !== substr( $url, 0, 2 ) ) {
+						if ( '' !== $base_dir ) {
+							$url = $this->strip_base_dir_prefix( $url, $base_dir );
+						}
 						$url = esc_url( $prefix . $url );
 					}
 
@@ -220,7 +253,7 @@ class Juliet_HTML_Patcher {
 					return $m[0];
 				}
 
-				return ' ' . strtolower( $m[1] ) . $m[2] . $m[3] . esc_url( implode( ', ', $rebuilt ) ) . $m[3];
+				return ' ' . strtolower( $m[1] ) . $m[2] . $m[3] . esc_attr( implode( ', ', $rebuilt ) ) . $m[3];
 			},
 			$html
 		);
@@ -232,15 +265,21 @@ class Juliet_HTML_Patcher {
 	 * Rewrites root-relative url() references inside inline styles/style
 	 * blocks under a prefix.
 	 *
-	 * @param string $html   HTML.
-	 * @param string $prefix Resolution prefix (no trailing slash).
+	 * @param string $html     HTML.
+	 * @param string $prefix   Resolution prefix (no trailing slash).
+	 * @param string $base_dir Optional remote base directory to deduplicate.
 	 * @return string
 	 */
-	protected function rewrite_inline_css_urls( $html, $prefix ) {
+	protected function rewrite_inline_css_urls( $html, $prefix, $base_dir = '' ) {
 		$out = preg_replace_callback(
 			'~url\(\s*([\'"]?)/(?!/)([^)\'"]+)\1\s*\)~i',
-			function ( $m ) use ( $prefix ) {
-				return 'url(' . $m[1] . esc_attr( $prefix . '/' . ltrim( $this->decode_attr( $m[2] ), '/' ) ) . $m[1] . ')';
+			function ( $m ) use ( $prefix, $base_dir ) {
+				$path = '/' . ltrim( $this->decode_attr( $m[2] ), '/' );
+				if ( '' !== $base_dir ) {
+					$path = $this->strip_base_dir_prefix( $path, $base_dir );
+				}
+
+				return 'url(' . $m[1] . esc_attr( $prefix . '/' . ltrim( $path, '/' ) ) . $m[1] . ')';
 			},
 			$html
 		);
@@ -476,7 +515,7 @@ class Juliet_HTML_Patcher {
 
 		// 1. Rewrite absolute and protocol-relative links on <a>, <area>, and <form> tags
 		$out = preg_replace_callback(
-			'~(<(?:a|area)\b[^>]*\shref|<form\b[^>]*\saction)(\s*=\s*)(["\']?)((?:https?:)?//[^\s>"\']+)\3~i',
+			'~(<(?:a|area)\b[^>]*\shref|<form\b[^>]*\saction|<(?:button|input)\b[^>]*\sformaction)(\s*=\s*)(["\']?)((?:https?:)?//[^\s>"\']+)\3~i',
 			function ( $m ) use ( $target_hosts, $local_host, $slug, $base_dir ) {
 				$url = $this->decode_attr( $m[4] );
 				$p   = wp_parse_url( $url );
@@ -518,7 +557,7 @@ class Juliet_HTML_Patcher {
 
 		// 2. Rewrite root-relative links on <a>, <area>, and <form> tags
 		$out = preg_replace_callback(
-			'~(<(?:a|area)\b[^>]*\shref|<form\b[^>]*\saction)(\s*=\s*)(["\']?)(/(?!/)[^\s>"\']*)\3~i',
+			'~(<(?:a|area)\b[^>]*\shref|<form\b[^>]*\saction|<(?:button|input)\b[^>]*\sformaction)(\s*=\s*)(["\']?)(/(?!/)[^\s>"\']*)\3~i',
 			function ( $m ) use ( $slug, $base_dir ) {
 				$raw_val = $this->decode_attr( $m[4] );
 
@@ -547,12 +586,67 @@ class Juliet_HTML_Patcher {
 	}
 
 	/**
+	 * Rewrites <meta http-equiv="refresh" content="N;url=..."> destinations
+	 * pointing at the remote origin back into the local mask slug.
+	 *
+	 * @param string   $html          HTML.
+	 * @param string   $origin        Remote origin.
+	 * @param object   $mask          Active mask row.
+	 * @param string   $source_url    Outbound URL actually fetched.
+	 * @param string   $effective_url Optional effective destination URL after redirects.
+	 * @param string[] $extra_hosts   Optional additional known target hosts.
+	 * @return string
+	 */
+	public function rewrite_meta_refresh( $html, $origin, $mask, $source_url, $effective_url = '', array $extra_hosts = array() ) {
+		if ( false === stripos( $html, 'refresh' ) ) {
+			return $html;
+		}
+
+		$slug     = trim( (string) $mask->mask_slug, '/' );
+		$base_dir = $this->base_dir_of( $source_url );
+		if ( '' === $base_dir && ! empty( $mask->target_url ) ) {
+			$base_dir = $this->base_dir_of( $mask->target_url );
+		}
+		$target_hosts = $this->collect_target_hosts( $origin, $mask, $source_url, $effective_url, $extra_hosts );
+
+		$out = preg_replace_callback(
+			'~(<meta\b[^>]*http-equiv\s*=\s*["\']?refresh["\']?[^>]*content\s*=\s*)(["\'])(\s*\d+\s*;\s*url\s*=\s*)([^"\']+)\2~i',
+			function ( $m ) use ( $target_hosts, $slug, $base_dir ) {
+				$raw_url = trim( $this->decode_attr( $m[4] ) );
+				$p       = wp_parse_url( $raw_url );
+
+				if ( empty( $p['host'] ) ) {
+					if ( '/' === substr( $raw_url, 0, 1 ) && '//' !== substr( $raw_url, 0, 2 ) ) {
+						$path     = isset( $p['path'] ) ? $this->strip_base_dir_prefix( $p['path'], $base_dir ) : '/';
+						$query    = isset( $p['query'] ) ? '?' . $p['query'] : '';
+						$fragment = isset( $p['fragment'] ) ? '#' . $p['fragment'] : '';
+						return $m[1] . $m[2] . $m[3] . esc_url( home_url( '/' . $slug . '/' . ltrim( $path, '/' ) . $query . $fragment ) ) . $m[2];
+					}
+					return $m[0];
+				}
+
+				if ( ! $this->matches_target_host( $p['host'], $target_hosts ) ) {
+					return $m[0];
+				}
+
+				$path     = isset( $p['path'] ) ? $this->strip_base_dir_prefix( $p['path'], $base_dir ) : '/';
+				$query    = isset( $p['query'] ) ? '?' . $p['query'] : '';
+				$fragment = isset( $p['fragment'] ) ? '#' . $p['fragment'] : '';
+				return $m[1] . $m[2] . $m[3] . esc_url( home_url( '/' . $slug . '/' . ltrim( $path, '/' ) . $query . $fragment ) ) . $m[2];
+			},
+			$html
+		);
+
+		return is_string( $out ) ? $out : $html;
+	}
+
+	/**
 	 * Injects a <base href> tag inside <head>.
 	 *
 	 * Deliberately avoids a DOMDocument round-trip to preserve SPA code integrity.
 	 * The tag is inserted by byte offset so every other byte of the document survives
-	 * untouched. Any <base> tag shipped by the remote document is removed
-	 * first (browsers honor only the first one).
+	 * untouched. Any <base> tag shipped by the remote document inside <head> is
+	 * removed first (browsers honor only the first one).
 	 *
 	 * @param string $html      HTML.
 	 * @param string $base_href Absolute URL for the base href.
@@ -565,11 +659,25 @@ class Juliet_HTML_Patcher {
 			return $html;
 		}
 
-		$original = $html;
-		$html     = preg_replace( '~<base\b[^>]*>~i', '', $html );
+		// Strip existing <base> tags only inside <head>...</head> markup, skipping <script>, <style>, and comments.
+		$stripped = preg_replace_callback(
+			'~(<head\b[^>]*>)(.*?)(</head>)~is',
+			function ( $m ) {
+				$cleaned = preg_replace_callback(
+					'~(<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<!--.*?-->)|<base\b[^>]*>~is',
+					function ( $inner ) {
+						return ! empty( $inner[1] ) ? $inner[1] : '';
+					},
+					$m[2]
+				);
+				return $m[1] . ( is_string( $cleaned ) ? $cleaned : $m[2] ) . $m[3];
+			},
+			$html,
+			1
+		);
 
-		if ( ! is_string( $html ) ) {
-			$html = $original;
+		if ( is_string( $stripped ) ) {
+			$html = $stripped;
 		}
 
 		$tag = '<base href="' . $href . '">';

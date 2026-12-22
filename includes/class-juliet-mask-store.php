@@ -22,6 +22,13 @@ class Juliet_Mask_Store {
 	protected $table;
 
 	/**
+	 * Per-request in-memory cache of active masks keyed by lowercase slug.
+	 *
+	 * @var array<string, object>|null
+	 */
+	protected $memory_cache = null;
+
+	/**
 	 * Allowed status values.
 	 *
 	 * @var string[]
@@ -359,16 +366,14 @@ class Juliet_Mask_Store {
 	 * @return array<string, object>
 	 */
 	public function active_map() {
-		static $memory_cache = null;
-
-		if ( null !== $memory_cache ) {
-			return $memory_cache;
+		if ( null !== $this->memory_cache ) {
+			return $this->memory_cache;
 		}
 
 		$cached = wp_cache_get( 'active_masks_map', 'juliet' );
 
 		if ( is_array( $cached ) ) {
-			$memory_cache = $cached;
+			$this->memory_cache = $cached;
 			return $cached;
 		}
 
@@ -389,7 +394,7 @@ class Juliet_Mask_Store {
 		}
 
 		wp_cache_set( 'active_masks_map', $map, 'juliet' );
-		$memory_cache = $map;
+		$this->memory_cache = $map;
 
 		return $map;
 	}
@@ -412,15 +417,43 @@ class Juliet_Mask_Store {
 	}
 
 	/**
+	 * Purges all cached remote proxy responses (transients).
+	 *
+	 * @return int Number of deleted option rows.
+	 */
+	public function clear_response_caches() {
+		global $wpdb;
+
+		if ( ! isset( $wpdb->options ) ) {
+			return 0;
+		}
+
+		$deleted = $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			$wpdb->prepare(
+				'DELETE FROM %i WHERE option_name LIKE %s OR option_name LIKE %s',
+				$wpdb->options,
+				'\_transient\_juliet\_resp\_%',
+				'\_transient\_timeout\_juliet\_resp\_%'
+			)
+		);
+
+		return false !== $deleted ? (int) $deleted : 0;
+	}
+
+	/**
 	 * Clears cached lookups and schedules a rewrite-rule flush.
 	 */
 	public function invalidate_caches() {
+		$this->memory_cache = null;
+
 		wp_cache_delete( 'active_masks', 'juliet' );
 		wp_cache_delete( 'active_masks_map', 'juliet' );
 
 		if ( function_exists( 'wp_cache_flush_group' ) ) {
 			@wp_cache_flush_group( 'juliet' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
 		}
+
+		$this->clear_response_caches();
 
 		update_option( 'juliet_flush_required', 1, false );
 	}

@@ -65,6 +65,13 @@ class Juliet_Proxy {
 	 */
 	protected $redirect_history_urls = array();
 
+	/**
+	 * Cache status for diagnostic response header (HIT, MISS, BYPASS).
+	 *
+	 * @var string
+	 */
+	protected $cache_status = 'BYPASS';
+
 	public function __construct( Juliet_Mask_Store $store ) {
 		$this->store   = $store;
 		$this->patcher = new Juliet_HTML_Patcher();
@@ -109,12 +116,21 @@ class Juliet_Proxy {
 			$this->deliver_options();
 		}
 
-		if ( in_array( $method, array( 'GET', 'HEAD' ), true ) ) {
+		if ( 'GET' === $method && $this->cache_ttl() > 0 ) {
 			$cached = $this->cache_get( $validated );
 
 			if ( is_array( $cached ) ) {
+				$this->cache_status = 'HIT';
+				if ( ! empty( $cached['effective_url'] ) ) {
+					$this->effective_target_url = (string) $cached['effective_url'];
+				}
+				if ( ! empty( $cached['redirect_history'] ) && is_array( $cached['redirect_history'] ) ) {
+					$this->redirect_history_urls = $cached['redirect_history'];
+				}
 				$this->deliver( $cached['code'], $cached['type'], $cached['body'], $cached['headers'], $method );
 			}
+
+			$this->cache_status = 'MISS';
 		}
 
 		$response = $this->fetch( $validated, $method );
@@ -128,22 +144,25 @@ class Juliet_Proxy {
 		}
 
 		$code    = (int) wp_remote_retrieve_response_code( $response );
-		$type    = (string) wp_remote_retrieve_header( $response, 'content-type' );
+		$type    = $this->header_to_string( wp_remote_retrieve_header( $response, 'content-type' ) );
 		$body    = (string) wp_remote_retrieve_body( $response );
 		$headers = array(
-			'location'      => (string) wp_remote_retrieve_header( $response, 'location' ),
-			'disposition'   => (string) wp_remote_retrieve_header( $response, 'content-disposition' ),
-			'set-cookie'    => (string) wp_remote_retrieve_header( $response, 'set-cookie' ),
-			'etag'          => (string) wp_remote_retrieve_header( $response, 'etag' ),
-			'last-modified' => (string) wp_remote_retrieve_header( $response, 'last-modified' ),
+			'location'      => $this->header_to_string( wp_remote_retrieve_header( $response, 'location' ) ),
+			'disposition'   => $this->header_to_string( wp_remote_retrieve_header( $response, 'content-disposition' ) ),
+			'set-cookie'    => $this->header_to_string( wp_remote_retrieve_header( $response, 'set-cookie' ) ),
+			'etag'          => $this->header_to_string( wp_remote_retrieve_header( $response, 'etag' ) ),
+			'last-modified' => $this->header_to_string( wp_remote_retrieve_header( $response, 'last-modified' ) ),
 		);
 
 		if ( '' === trim( $type ) ) {
-			$type = $this->infer_content_type( $validated );
+			$type = $this->infer_content_type( '' !== $this->effective_target_url ? $this->effective_target_url : $validated );
 		}
 
-		if ( $this->cache_ttl() > 0 && in_array( $method, array( 'GET', 'HEAD' ), true ) && $code >= 200 && $code < 400 && '' === $headers['set-cookie'] && strlen( $body ) <= $this->max_cache_bytes() ) {
-			$this->cache_set( $validated, compact( 'code', 'type', 'body', 'headers' ) );
+		// Cache only full GET 2xx responses without Set-Cookie (never HEAD or 3xx).
+		if ( $this->cache_ttl() > 0 && 'GET' === $method && $code >= 200 && $code < 300 && '' === $headers['set-cookie'] && strlen( $body ) <= $this->max_cache_bytes() ) {
+			$effective_url    = $this->effective_target_url;
+			$redirect_history = $this->redirect_history_urls;
+			$this->cache_set( $validated, compact( 'code', 'type', 'body', 'headers', 'effective_url', 'redirect_history' ) );
 		}
 
 		$this->deliver( $code, $type, $body, $headers, $method );
@@ -328,14 +347,13 @@ class Juliet_Proxy {
 		/**
 		 * Allows proxying to private/internal network targets.
 		 *
-		 * Automatically enabled in local / development environments.
+		 * Automatically enabled only in local / development environments
+		 * (never blindly bypassed on production hosts).
 		 *
 		 * @param bool $allow Default based on environment.
 		 */
 		$is_local_env = ( function_exists( 'wp_get_environment_type' ) && in_array( wp_get_environment_type(), array( 'local', 'development' ), true ) )
-			|| ( defined( 'WP_DEBUG' ) && WP_DEBUG )
-			|| ( in_array( $host, array( 'localhost', '127.0.0.1', '::1' ), true ) )
-			|| ( preg_match( '/\.(local|test|ddev\.site|internal|localhost)$/i', $host ) );
+			|| ( defined( 'WP_DEBUG' ) && WP_DEBUG && ( in_array( $host, array( 'localhost', '127.0.0.1', '::1' ), true ) || (bool) preg_match( '/\.(local|test|ddev\.site|localhost)$/i', $host ) ) );
 
 		if ( apply_filters( 'juliet_allow_private_targets', $is_local_env ) ) {
 			return $url;
@@ -568,51 +586,167 @@ class Juliet_Proxy {
 	}
 
 	/**
-	 * Performs the remote request.
+	 * Performs the remote request with SSRF-checked redirect following.
 	 *
 	 * @param string $url    Target URL.
 	 * @param string $method HTTP method.
 	 * @return array|WP_Error
 	 */
 	protected function fetch( $url, $method ) {
-		$args = array(
-			'timeout'     => $this->timeout(),
-			'redirection' => 5,
-			'blocking'    => true,
-			'sslverify'   => true,
-			'headers'     => $this->request_headers( $this->mask, $url ),
-			'method'      => $method,
-			'data_format' => 'body',
-		);
+		$current_url    = $url;
+		$current_method = $method;
+		$max_redirects  = 5;
+		$request_body   = '';
+		$content_type   = '';
 
 		if ( ! in_array( $method, array( 'GET', 'HEAD', 'OPTIONS' ), true ) ) {
-			$body = (string) file_get_contents( 'php://input' ); // phpcs:ignore WordPress.WP.AlternativeFunctions
+			$request_body = (string) file_get_contents( 'php://input' ); // phpcs:ignore WordPress.WP.AlternativeFunctions
+			$content_type = ! empty( $_SERVER['CONTENT_TYPE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['CONTENT_TYPE'] ) ) : '';
 
-			if ( '' !== $body ) {
-				$args['body'] = $body;
-			}
-
-			if ( ! empty( $_SERVER['CONTENT_TYPE'] ) ) {
-				$args['headers']['Content-Type'] = sanitize_text_field( wp_unslash( $_SERVER['CONTENT_TYPE'] ) );
+			if ( '' === $request_body && false !== stripos( $content_type, 'application/x-www-form-urlencoded' ) && ! empty( $_POST ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+				$request_body = http_build_query( wp_unslash( $_POST ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
 			}
 		}
 
-		/**
-		 * Filters the wp_remote_request() arguments.
-		 *
-		 * @param array  $args   Request args.
-		 * @param string $url    Target URL.
-		 * @param object $mask   Active mask row.
-		 */
-		$args = apply_filters( 'juliet_request_args', $args, $url, $this->mask );
+		$this->effective_target_url = $current_url;
 
-		$response = wp_remote_request( $url, $args );
+		for ( $hop = 0; $hop <= $max_redirects; $hop++ ) {
+			$args = array(
+				'timeout'     => $this->timeout(),
+				'redirection' => 0,
+				'blocking'    => true,
+				'sslverify'   => true,
+				'headers'     => $this->request_headers( $this->mask, $current_url ),
+				'method'      => $current_method,
+				'data_format' => 'body',
+			);
 
-		if ( ! is_wp_error( $response ) ) {
-			$this->extract_effective_url( $response );
+			if ( ! in_array( $current_method, array( 'GET', 'HEAD', 'OPTIONS' ), true ) ) {
+				if ( '' !== $request_body ) {
+					$args['body'] = $request_body;
+				}
+				if ( '' !== $content_type ) {
+					$args['headers']['Content-Type'] = $content_type;
+				}
+			}
+
+			/**
+			 * Filters the wp_remote_request() arguments.
+			 *
+			 * @param array  $args   Request args.
+			 * @param string $url    Target URL.
+			 * @param object $mask   Active mask row.
+			 */
+			$args = apply_filters( 'juliet_request_args', $args, $current_url, $this->mask );
+
+			$response = wp_remote_request( $current_url, $args );
+
+			if ( is_wp_error( $response ) ) {
+				return $response;
+			}
+
+			$code     = (int) wp_remote_retrieve_response_code( $response );
+			$location = $this->header_to_string( wp_remote_retrieve_header( $response, 'location' ) );
+
+			if ( ! in_array( $code, array( 301, 302, 303, 307, 308 ), true ) || '' === trim( $location ) ) {
+				$this->effective_target_url = $current_url;
+				return $response;
+			}
+
+			$next_url = $this->resolve_redirect_url( $location, $current_url );
+			$next_p   = wp_parse_url( $next_url );
+
+			if ( empty( $next_p['host'] ) ) {
+				$this->effective_target_url = $current_url;
+				return $response;
+			}
+
+			// External third-party redirects (Stripe, OAuth, PayPal) go back to the browser.
+			$target_hosts = $this->get_all_target_hosts();
+			if ( ! $this->patcher->matches_target_host( $next_p['host'], $target_hosts ) ) {
+				$this->effective_target_url = $current_url;
+				return $response;
+			}
+
+			// Only follow same-origin hops internally if URL stays canonical or request is GET/HEAD.
+			$curr_p      = wp_parse_url( $current_url );
+			$curr_path   = isset( $curr_p['path'] ) ? rtrim( $curr_p['path'], '/' ) : '';
+			$next_path   = isset( $next_p['path'] ) ? rtrim( $next_p['path'], '/' ) : '';
+			$is_canon    = ( $curr_path === $next_path );
+
+			if ( ! $is_canon && ! in_array( $current_method, array( 'GET', 'HEAD' ), true ) && 303 !== $code ) {
+				$this->effective_target_url = $current_url;
+				return $response;
+			}
+
+			// Re-validate SSRF on every hop before following.
+			$validated_next = $this->validate_outbound_url( $next_url );
+			if ( is_wp_error( $validated_next ) ) {
+				return $validated_next;
+			}
+
+			if ( $hop >= $max_redirects ) {
+				$this->effective_target_url = $current_url;
+				return $response;
+			}
+
+			$this->redirect_history_urls[] = $current_url;
+			$current_url                   = $validated_next;
+			$this->effective_target_url    = $current_url;
+
+			if ( 303 === $code ) {
+				$current_method = 'GET';
+				$request_body   = '';
+				$content_type   = '';
+			}
 		}
 
-		return $response;
+		return new WP_Error( 'juliet_too_many_redirects', __( 'Too many redirects from remote target.', 'juliet-just-masks' ) );
+	}
+
+	/**
+	 * Resolves a redirect Location header against the current hop URL.
+	 *
+	 * @param string $location Location header value.
+	 * @param string $base_url Current request URL.
+	 * @return string Absolute URL.
+	 */
+	protected function resolve_redirect_url( $location, $base_url ) {
+		$location = trim( (string) $location );
+		$base_p   = wp_parse_url( $base_url );
+		$scheme   = isset( $base_p['scheme'] ) ? $base_p['scheme'] : 'https';
+		$host     = isset( $base_p['host'] ) ? $base_p['host'] : '';
+		$port     = isset( $base_p['port'] ) ? ':' . $base_p['port'] : '';
+		$origin   = $scheme . '://' . $host . $port;
+
+		if ( preg_match( '#^https?://#i', $location ) ) {
+			return $location;
+		}
+
+		if ( 0 === strpos( $location, '//' ) ) {
+			return $scheme . ':' . $location;
+		}
+
+		if ( 0 === strpos( $location, '/' ) ) {
+			return $origin . $location;
+		}
+
+		$base_dir = $this->patcher->base_dir_of( $base_url );
+		return $origin . ( '' !== $base_dir ? $base_dir : '' ) . '/' . ltrim( $location, '/' );
+	}
+
+	/**
+	 * Safely normalizes single or multi-value HTTP headers to a string.
+	 *
+	 * @param string|string[] $header Raw header value.
+	 * @return string
+	 */
+	protected function header_to_string( $header ) {
+		if ( is_array( $header ) ) {
+			return implode( ', ', array_map( 'strval', $header ) );
+		}
+
+		return (string) $header;
 	}
 
 	/**
@@ -744,6 +878,7 @@ class Juliet_Proxy {
 		status_header( $code );
 		header( 'Content-Type: ' . $sanitized_type );
 		header( 'X-Juliet-Proxy: active' );
+		header( 'X-Juliet-Cache: ' . $this->cache_status );
 		header( 'Access-Control-Allow-Origin: *' );
 
 		if ( $code >= 300 && $code < 400 && '' !== $headers['location'] ) {
@@ -772,9 +907,10 @@ class Juliet_Proxy {
 		}
 
 		if ( $is_html && $ok_code && $is_get ) {
-			$body = $this->patcher->patch( $body, $this->current_target_url(), $this->mask, $this->current_subpath(), $this->effective_target_url, $this->get_all_target_hosts() );
+			$patch_source = '' !== $this->effective_target_url ? $this->effective_target_url : $this->current_target_url();
+			$body         = $this->patcher->patch( $body, $patch_source, $this->mask, $this->current_subpath(), $this->effective_target_url, $this->get_all_target_hosts() );
 		} elseif ( $is_css && $ok_code && $is_get ) {
-			$prefix = ! empty( $this->mask->enable_base_inject ) ? home_url( '/' . trim( $this->mask->mask_slug, '/' ) ) : $this->patcher->origin_of( $this->target_url );
+			$prefix = ! empty( $this->mask->enable_base_inject ) ? home_url( '/' . trim( $this->mask->mask_slug, '/' ) ) : $this->patcher->origin_of( '' !== $this->effective_target_url ? $this->effective_target_url : $this->target_url );
 			$body   = $this->patcher->patch_standalone_css( $body, $prefix );
 		}
 

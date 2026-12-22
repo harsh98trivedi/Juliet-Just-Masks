@@ -60,7 +60,13 @@
 				var trigger = document.createElement( 'div' );
 				trigger.className = 'jjm-select-trigger';
 				var initialText = ( select.options[ select.selectedIndex ] && select.options[ select.selectedIndex ].text ) ? select.options[ select.selectedIndex ].text : 'Select...';
-				trigger.innerHTML = '<span class="jjm-selected-text">' + initialText + '</span><span class="dashicons dashicons-arrow-down-alt2"></span>';
+				var textSpan = document.createElement( 'span' );
+				textSpan.className = 'jjm-selected-text';
+				textSpan.textContent = initialText;
+				var arrowSpan = document.createElement( 'span' );
+				arrowSpan.className = 'dashicons dashicons-arrow-down-alt2';
+				trigger.appendChild( textSpan );
+				trigger.appendChild( arrowSpan );
 				wrapper.appendChild( trigger );
 
 				// Create dropdown menu
@@ -431,6 +437,80 @@
 		} );
 
 		// ==================================================================
+		// CLEAR CACHE & FLUSH REWRITE RULES
+		// ==================================================================
+		var btnClearCache = document.getElementById( 'jjm-btn-clear-cache' );
+
+		if ( btnClearCache && typeof juliet_vars !== 'undefined' && juliet_vars.clear_cache_nonce ) {
+			btnClearCache.addEventListener( 'click', function ( e ) {
+				e.preventDefault();
+				var labelSpan = btnClearCache.querySelector( 'span:last-child' );
+				var iconSpan  = btnClearCache.querySelector( '.dashicons' );
+				var origLabel = labelSpan ? labelSpan.textContent : 'Clear Cache';
+
+				btnClearCache.disabled = true;
+				if ( labelSpan ) {
+					labelSpan.textContent = 'Clearing…';
+				}
+				if ( iconSpan ) {
+					iconSpan.style.animation = 'spin 1s linear infinite';
+				}
+
+				var formData = new FormData();
+				formData.append( 'action', 'juliet_clear_cache' );
+				formData.append( 'nonce', juliet_vars.clear_cache_nonce );
+
+				fetch( juliet_vars.ajax_url, {
+					method: 'POST',
+					body: formData
+				} )
+					.then( function ( res ) { return res.json(); } )
+					.then( function ( res ) {
+						if ( res && res.success ) {
+							if ( labelSpan ) {
+								labelSpan.textContent = 'Cleared!';
+							}
+							if ( iconSpan ) {
+								iconSpan.className = 'dashicons dashicons-yes-alt';
+								iconSpan.style.color = '#10b981';
+								iconSpan.style.animation = '';
+							}
+							setTimeout( function () {
+								if ( labelSpan ) {
+									labelSpan.textContent = origLabel;
+								}
+								if ( iconSpan ) {
+									iconSpan.className = 'dashicons dashicons-update';
+									iconSpan.style.color = '';
+								}
+								btnClearCache.disabled = false;
+							}, 1800 );
+						} else {
+							alert( 'Clear cache failed: ' + ( ( res && res.data ) || 'Unknown error' ) );
+							if ( labelSpan ) {
+								labelSpan.textContent = origLabel;
+							}
+							if ( iconSpan ) {
+								iconSpan.style.animation = '';
+							}
+							btnClearCache.disabled = false;
+						}
+					} )
+					.catch( function ( err ) {
+						console.error( err );
+						alert( 'Network error clearing cache.' );
+						if ( labelSpan ) {
+							labelSpan.textContent = origLabel;
+						}
+						if ( iconSpan ) {
+							iconSpan.style.animation = '';
+						}
+						btnClearCache.disabled = false;
+					} );
+			} );
+		}
+
+		// ==================================================================
 		// EXPORT LOGIC
 		// ==================================================================
 		var btnExport = document.getElementById( 'jjm-btn-export' );
@@ -528,7 +608,7 @@
 					}
 
 					var existingSlugs = new Set();
-					document.querySelectorAll( '.jjm-mask-card[data-slug]' ).forEach( function ( card ) {
+					document.querySelectorAll( '.jjm-card[data-slug]' ).forEach( function ( card ) {
 						var slug = card.getAttribute( 'data-slug' );
 						if ( slug ) {
 							existingSlugs.add( slug.toLowerCase() );
@@ -663,6 +743,13 @@
 			} );
 		}
 
+		if ( btnDoneReload && logsModal ) {
+			btnDoneReload.addEventListener( 'click', function () {
+				logsModal.setAttribute( 'hidden', '' );
+				window.location.reload();
+			} );
+		}
+
 		// ==================================================================
 		// BASE TAG INFO BOX TOGGLE & MODAL
 		// ==================================================================
@@ -764,7 +851,7 @@
 						conflictText.textContent = res.data.message;
 						if ( res.data.url ) {
 							conflictLink.href = res.data.url;
-							conflictLink.textContent = ( res.data.type === 'redirect' ) ? 'View Redirect \u2192' : 'View ' + ( res.data.type === 'page' ? 'Page' : 'Post' ) + ' \u2192';
+							conflictLink.textContent = ( res.data.type === 'redirect' ) ? 'View Redirect' : 'View ' + ( res.data.type === 'page' ? 'Page' : 'Post' );
 							conflictLink.classList.remove( 'hidden' );
 						} else {
 							conflictLink.classList.add( 'hidden' );
